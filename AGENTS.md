@@ -11,6 +11,14 @@ from the **Cobbleverse** modpack (Modrinth, latest version) into clean, UI-ready
   34 species have no spawn pool → species-only files)
 - **(C)** spawn weights + conditions per location →
   `output/<pack>-<version>/spawn_weights.json` — the single odds source
+  (plain `pokemon` rows and `pokemon-herd` rows; herd rows carry
+  `pokemon: [member ids]` and their per-member table lives in `pokemon/<id>.json`)
+- **(B)** habitat pools (Cobblemon 1.8, `data/cobblemon/habitat_pools/<id>.json`) →
+  `output/<pack>-<version>/habitats.json` — each habitat (bug mound, desert oasis, …)
+  is a placed structure with its own phase-cycling spawn pool; rows carry `phases`
+  (raw strings like `1-4`, `1, 3-9`) + `species`+`modifiers` → raw `pokemon` id.
+  Same bucket math as (C), with the `activatedHabitatBuckets` table.
+  Habitat rows also appear in `pokemon/<id>.json` `spawn_rules` (with `habitat` + `phases`).
 - drops for any world state are computed from (C); `examples/spawn_odds.py` is the
   reference calculator: where a Pokémon appears, when, and how likely per roll
   (event/spawn triggers included)
@@ -91,6 +99,12 @@ P(row @ L, state S) = bucket_weights[b] / Σ(bucket weights of buckets active @ 
   within the location — kept as reference info.
 - `weight: 0` rows are trigger/event spawns (custom zones, story spawns); they are
   never rolled — `examples/spawn_odds.py` lists them separately per Pokémon.
+- **Herd rows (Cobblemon 1.8)**: `type: pokemon-herd` entries in pools under
+  `spawn_pool_world/herds/` spawn a group: the `herd` table in
+  `pokemon/<id>.json` lists each member (leader/follower, level + offset,
+  max_times, weight) and `max_herd_size` caps the group; in
+  `spawn_weights.json` a herd row's `pokemon` is the list of member ids
+  (same weight math as plain rows; a new `boss` bucket exists in 1.8).
 - The pack sometimes duplicates entries in a pool (e.g. basculin ×6); in-game each
   copy adds weight, so the lookup aggregates by **(pokemon, bucket, conditions)**
   — one row = one coherent world state (identical duplicates summed).

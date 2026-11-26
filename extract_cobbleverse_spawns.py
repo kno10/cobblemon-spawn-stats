@@ -77,6 +77,8 @@ USER_AGENT = "cobbleverse-spawn-extractor/1.0"
 DEFAULT_BUCKET_WEIGHTS = {"common": 1.0, "uncommon": 1.0, "rare": 1.0, "ultra-rare": 1.0}
 
 POOLS_RE = re.compile(r"^data/cobblemon/spawn_pool_world/[^/]+\.json$")
+HERD_POOL_RE = re.compile(r"^data/cobblemon/spawn_pool_world/herds/[^/]+\.json$")
+HABITAT_RE = re.compile(r"^data/cobblemon/habitat_pools/[^/]+\.json$")
 SPECIES_RE = re.compile(r"^data/cobblemon/species/\w*/[^/]+\.json$")
 TAG_RE = re.compile(r"^data/([\w-]+)/tags/worldgen/biome/(.+)\.json$")
 LANG_RE = re.compile(r"^assets/cobblemon/lang/[^/]+\.json$")
@@ -184,6 +186,7 @@ def normalize_tag_members(values) -> list[dict]:
 
 def collect_sources(sources: list[dict]) -> tuple[
         dict[str, tuple[dict, str]],
+        dict[str, tuple[dict, str]],
         dict[str, tuple[list[dict], str]],
         dict[str, tuple[dict, str]],
         dict[str, tuple[dict, str]],
@@ -193,6 +196,7 @@ def collect_sources(sources: list[dict]) -> tuple[
         dict[str, tuple[bytes, str]],
         dict[str, dict[str, int]],]:
     pools: dict[str, tuple[dict, str]] = {}
+    habitat_pools: dict[str, tuple[dict, str]] = {}
     biome_tags: dict[str, tuple[list[dict], str]] = {}
     presets: dict[str, tuple[dict, str]] = {}
     spawner_cfgs: dict[str, tuple[dict, str]] = {}
@@ -203,14 +207,15 @@ def collect_sources(sources: list[dict]) -> tuple[
 
     for source in sorted(sources, key=lambda s: (s["tier"], s["label"])):
         label = source["label"]
-        stats = {"pools": 0, "biome_tags": 0, "presets": 0, "spawner_cfg": 0,
+        stats = {"pools": 0, "habitat_pools": 0, "biome_tags": 0, "presets": 0, "spawner_cfg": 0,
                  "pasture_cfg": 0, "species": 0, "lang": 0}
 
         def scan(z: zipfile.ZipFile) -> None:
             for name in z.namelist():
                 if name.endswith("/"):
                     continue
-                if not (POOLS_RE.match(name) or TAG_RE.match(name) or PRESET_RE.match(name)
+                if not ((POOLS_RE.match(name) or HERD_POOL_RE.match(name) or HABITAT_RE.match(name))
+                        or TAG_RE.match(name) or PRESET_RE.match(name)
                         or SPAWNER_CFG_RE.match(name) or SPECIES_RE.match(name)
                         or PASTURE_CFG_RE.match(name) or LANG_RE.match(name)):
                     continue
@@ -228,9 +233,12 @@ def collect_sources(sources: list[dict]) -> tuple[
                 except (UnicodeDecodeError, ValueError) as e:
                     print(f"      ! {label}: skipping non-JSON entry {name} ({e.__class__.__name__})")
                     continue
-                if POOLS_RE.match(name):
+                if POOLS_RE.match(name) or HERD_POOL_RE.match(name):
                     pools[name] = (data, label)
                     stats["pools"] += 1
+                elif HABITAT_RE.match(name):
+                    habitat_pools[name] = (data, label)
+                    stats["habitat_pools"] += 1
                 elif SPECIES_RE.match(name):
                     species_files.append((name, label, data))
                     stats["species"] += 1
@@ -266,7 +274,8 @@ def collect_sources(sources: list[dict]) -> tuple[
             with zipfile.ZipFile(arc) as z:
                 scan(z)
         per_source[label] = {k: v for k, v in stats.items() if v}
-    return pools, biome_tags, presets, spawner_cfgs, pasture_cfgs, species_files, langs, per_source
+    return (pools, habitat_pools, biome_tags, presets, spawner_cfgs, pasture_cfgs,
+            species_files, langs, per_source)
 
 
 def parse_level_range(value) -> list[int] | None:
@@ -405,14 +414,16 @@ def condition_descriptors(rec: dict) -> list[dict]:
 
 
 def build_spawn_record(entry: dict, pool_path: str, pool: dict, source_label: str) -> dict:
+    """Normalize one pool spawn row. `pokemon-herd` rows carry no single
+    `pokemon` ref: the member ids live in `herd` (cleaned per-species ids are
+    added in main, where the species-id set is known)."""
     pokemon = entry.get("pokemon")
     if isinstance(pokemon, str):
         pokemon_refs = [pokemon]
     elif isinstance(pokemon, list):
         pokemon_refs = [p for p in pokemon if isinstance(p, str)]
-    else:  # pokemon-herd entries: fall back to member ids
-        pokemon_refs = [h["pokemon"] for h in entry.get("herdablePokemon", [])
-                        if isinstance(h, dict) and isinstance(h.get("pokemon"), str)]
+    else:  # pokemon-herd entries: no single species ref
+        pokemon_refs = []
 
     condition = entry.get("condition") or {}
 
@@ -439,11 +450,47 @@ def build_spawn_record(entry: dict, pool_path: str, pool: dict, source_label: st
         "herd": [{
             "pokemon": h.get("pokemon"),
             "leader": h.get("isLeader", False),
+            "follower": h.get("isFollower", False),
             "level": parse_level_range(h.get("levelRange")),
+            "level_offset": parse_level_range(h.get("levelRangeOffset")),
+            "max_times": h.get("maxTimes"),
             "weight": h.get("weight"),
         } for h in entry.get("herdablePokemon", []) if isinstance(h, dict)],
         "source": f"{source_label} :: {pool_path}",
     }
+
+
+def build_habitat_record(entry: dict, pool_path: str, pool: dict, source_label: str) -> dict:
+    """Normalize one spawn row of a habitat pool (Cobblemon 1.8).
+
+    A habitat is a structure (e.g. bug mound, desert oasis) whose block cycles
+    through `phases`; each phase enables a subset of the rows, so the effective
+    spawn set depends on the current phase. `species` (title-case) plus
+    `modifiers` map to the same raw ids used everywhere else
+    (e.g. Rattata + 'alolan' -> 'rattata alolan')."""
+    species = entry.get("species") or ""
+    mod = entry.get("modifiers")
+    pokemon = f"{species.lower()} {mod}".strip() if mod else species.lower()
+    cond = {k: v for k, v in (entry.items())
+            if k not in ("species", "modifiers", "bucket", "weight", "levelRange",
+                         "spawnablePositionType", "phases") and v is not None}
+    return {
+        "pokemon": pokemon,
+        "bucket": entry.get("bucket"),
+        "level": parse_level_range(entry.get("levelRange")),
+        "phases": entry.get("phases"),
+        "weight": entry.get("weight"),
+        "position": entry.get("spawnablePositionType"),
+        "cond": cond,
+        "source": f"{source_label} :: {pool_path}",
+    }
+
+
+def clean_herd_member_ref(ref: str) -> str:
+    """Herd members may carry item/alpha modifiers
+    ('raticate alolan held_item=cobblemon:normal_gem alpha=true'); strip them
+    down to the raw variant id used everywhere else ('raticate alolan')."""
+    return re.split(r"\s+held_item=|\s+alpha=", ref, 1)[0]
 
 
 def build_drops(species_path: str, data: dict, source_label: str) -> dict:
@@ -645,8 +692,8 @@ def main() -> None:
     print(f"      {len(sources)} archives, {len(skipped)} locked files skipped (name filter)")
 
     print("[3/5] reading spawn data (only relevant JSON entries, nothing unpacked)")
-    (pools, biome_tags, presets, spawner_cfgs, pasture_cfgs, species_files,
-     langs, per_source) = collect_sources(
+    (pools, habitat_pools, biome_tags, presets, spawner_cfgs, pasture_cfgs,
+     species_files, langs, per_source) = collect_sources(
         sources)
     for s in sources:
         stats = per_source.get(s["label"], {})
@@ -658,22 +705,36 @@ def main() -> None:
 
     bucket_weights = dict(DEFAULT_BUCKET_WEIGHTS)
     bucket_weights_source = "built-in defaults (no spawner config found)"
-    # Priority: packed config override (mrpack) > spawner config shipped in archives
-    with zipfile.ZipFile(mrpack_path) as z:
-        if "overrides/config/cobblemon/spawning/best-spawner-config.json" in z.namelist():
-            cfg = json.loads(z.read("overrides/config/cobblemon/spawning/best-spawner-config.json"))
-            for b in cfg.get("buckets") or []:
-                if isinstance(b, dict) and "name" in b and "weight" in b:
-                    bucket_weights[b["name"]] = b["weight"]
-            bucket_weights_source = "mrpack: overrides/config/cobblemon/spawning/best-spawner-config.json"
-    if bucket_weights_source.startswith("built-in") and spawner_cfgs:
-        preferred = "data/cobblemon/spawning/best-spawner-config.json"
-        cfg_path = preferred if preferred in spawner_cfgs else sorted(spawner_cfgs)[0]
-        cfg = spawner_cfgs[cfg_path][0]
+
+    def read_spawner_cfg(cfg: dict, source_name: str) -> bool:
+        """best-spawner-config: v1 = {buckets: [{name, weight}]},
+        v2 (Cobblemon 1.8) = {worldBuckets: {name: weight}, ...bucket maps}.
+        Returns True if any bucket weights were found."""
+        got = False
         for b in cfg.get("buckets") or []:
             if isinstance(b, dict) and "name" in b and "weight" in b:
                 bucket_weights[b["name"]] = b["weight"]
-        bucket_weights_source = f"{cfg_path} (from {spawner_cfgs[cfg_path][1]})"
+                got = True
+        for name, w in (cfg.get("worldBuckets") or {}).items():
+            if isinstance(w, (int, float)):
+                bucket_weights[name] = w
+                got = True
+        if got:
+            nonlocal bucket_weights_source
+            bucket_weights_source = source_name
+        return got
+
+    # Priority: packed config override (mrpack) > spawner config shipped in archives
+    with zipfile.ZipFile(mrpack_path) as z:
+        if "overrides/config/cobblemon/spawning/best-spawner-config.json" in z.namelist():
+            read_spawner_cfg(
+                json.loads(z.read("overrides/config/cobblemon/spawning/best-spawner-config.json")),
+                "mrpack: overrides/config/cobblemon/spawning/best-spawner-config.json")
+    if bucket_weights_source.startswith("built-in") and spawner_cfgs:
+        preferred = "data/cobblemon/spawning/best-spawner-config.json"
+        cfg_path = preferred if preferred in spawner_cfgs else sorted(spawner_cfgs)[0]
+        read_spawner_cfg(spawner_cfgs[cfg_path][0],
+                         f"{cfg_path} (from {spawner_cfgs[cfg_path][1]})")
 
     # ---- pastureLoot config (pack overrides > mod-shipped config) -------------
     pasture_cfg: dict | None = None
@@ -687,6 +748,41 @@ def main() -> None:
         pasture_cfg, pasture_cfg_source = pasture_cfgs[cfg_path]
 
     print("[4/5] resolving biome tags -> locations")
+    # ---- (D) drops tables (species files; last scanned file per id wins) -------
+    by_sid: dict[str, list[tuple[str, str, dict]]] = {}
+    for path, label, data in species_files:
+        sid = path.rsplit("/", 1)[-1].removesuffix(".json")
+        by_sid.setdefault(sid, []).append((path, label, data))
+
+    # ---- (A) full species info (winning species file per id) -------------------
+    # Same winner rule as drops: last candidate in scan order (highest tier wins,
+    # then label) is authoritative. The raw file is passed through unmodified
+    # (clean() only strips nulls / empty containers) - evolutions, moves, drops,
+    # behaviour, evYield, baseStats, abilities, ... are kept as shipped.
+    species_info: dict[str, dict] = {}
+    for sid, cands in by_sid.items():
+        valid = [(p, l, d) for (p, l, d) in cands if isinstance(d, dict)]
+        if not valid:
+            continue
+        path, label, data = valid[-1]
+        entry: dict = {"data": data, "source": f"{label} :: {path}"}
+        if len(valid) > 1:
+            entry["overridden_by"] = sorted({l for _p, l, _d in valid if l != label})
+        species_info[sid] = entry
+
+    # ---- (A) per-pokemon files =================================================
+    by_pokemon: dict[str, dict] = {}
+
+    def add_pokemon(ref: str, rec: dict) -> None:
+        if not isinstance(ref, str) or not ref:
+            return
+        p = by_pokemon.setdefault(
+            ref, {"dex": None, "locations": [], "sources": set()})
+        if p["dex"] is None and rec.get("pool_dex") is not None:
+            p["dex"] = rec["pool_dex"]
+        p["locations"].append(rec)
+        p["sources"].add(rec["source"].split(" :: ")[0])
+
     # ---- normalize spawn records from effective pools -------------------------
     records: list[dict] = []
     for path in sorted(pools):
@@ -701,13 +797,35 @@ def main() -> None:
             rec = build_spawn_record(entry, f"spawn_pool_world/{base_name}", pool, source_label)
             rec["pool"] = base_name
             rec["pool_dex"] = int(m.group(1)) if m else None
+            if not rec["pokemon_refs"] and rec["herd"]:  # herd rows: member ids
+                rec["pokemon_refs"] = sorted({
+                    clean_herd_member_ref(h["pokemon"])
+                    for h in rec["herd"] if h.get("pokemon")})
             records.append(rec)
 
-    # ---- (D) drops tables (species files; last scanned file per id wins) -------
-    by_sid: dict[str, list[tuple[str, str, dict]]] = {}
-    for path, label, data in species_files:
-        sid = path.rsplit("/", 1)[-1].removesuffix(".json")
-        by_sid.setdefault(sid, []).append((path, label, data))
+    # ---- (B) habitat pools (Cobblemon 1.8): no biome refs, own phase-gated pool
+    habitat_records: dict[str, dict] = {}  # habitat id -> pool record
+    for path in sorted(habitat_pools):
+        pool, source_label = habitat_pools[path]
+        if not pool.get("enabled", True):
+            continue
+        base_name = path.rsplit("/", 1)[-1].removesuffix(".json")
+        rows = []
+        for entry in pool.get("spawns") or []:
+            if isinstance(entry, dict) and entry.get("species"):
+                rows.append(build_habitat_record(entry, f"habitat_pools/{base_name}",
+                                                 pool, source_label))
+        habitat_records[base_name] = {
+            "name": pool.get("name"),
+            "type": pool.get("type"),
+            "spawns": rows,
+            "source": f"{source_label} :: {path}",
+        }
+        for rec in rows:
+            rec["habitat"] = base_name
+            rec["pool"] = f"habitat_pools/{base_name}"
+            add_pokemon(rec["pokemon"], rec)
+
     drops: dict[str, dict] = {}  # species id -> record
     overridden_species: dict[str, list[str]] = {}
     for sid, cands in by_sid.items():
@@ -764,42 +882,11 @@ def main() -> None:
     for stale in sorted(pokemon_dir.glob("*.json")):  # fully regenerate: no stale files
         stale.unlink()
 
-    # ---- (A) per-pokemon files =================================================
-    by_pokemon: dict[str, dict] = {}
     for rec in records:
-        for ref in rec["pokemon_refs"]:
-            p = by_pokemon.setdefault(
-                ref, {"dex": None, "locations": [], "sources": set()})
-            if p["dex"] is None and rec["pool_dex"] is not None:
-                p["dex"] = rec["pool_dex"]
-            p["locations"].append(rec)
-            p["sources"].add(rec["source"].split(" :: ")[0])
-        if not rec["pokemon_refs"]:  # herds: map each member
-            for member in rec["herd"]:
-                ref = member["pokemon"]
-                if not ref:
-                    continue
-                p = by_pokemon.setdefault(ref, {"dex": None, "locations": [], "sources": set()})
-                if p["dex"] is None and rec["pool_dex"] is not None:
-                    p["dex"] = rec["pool_dex"]
-                p["locations"].append(rec)
-                p["sources"].add(rec["source"].split(" :: ")[0])
-
-    # ---- (A) full species info (winning species file per id) -------------------
-    # Same winner rule as drops: last candidate in scan order (highest tier wins,
-    # then label) is authoritative. The raw file is passed through unmodified
-    # (clean() only strips nulls / empty containers) - evolutions, moves, drops,
-    # behaviour, evYield, baseStats, abilities, ... are kept as shipped.
-    species_info: dict[str, dict] = {}
-    for sid, cands in by_sid.items():
-        valid = [(p, l, d) for (p, l, d) in cands if isinstance(d, dict)]
-        if not valid:
-            continue
-        path, label, data = valid[-1]
-        entry: dict = {"data": data, "source": f"{label} :: {path}"}
-        if len(valid) > 1:
-            entry["overridden_by"] = sorted({l for _p, l, _d in valid if l != label})
-        species_info[sid] = entry
+        refs = rec["pokemon_refs"] or [h["pokemon"] for h in rec["herd"]]
+        if refs:
+            for ref in refs:
+                add_pokemon(ref, rec)
 
     index_rows = []
     all_ids = sorted(set(by_pokemon) | set(species_info))
@@ -831,15 +918,33 @@ def main() -> None:
         seen: set[tuple] = set()
         locs = []
         for rec in p["locations"]:
-            key = (rec["spawn_id"], rec["source"])
+            refs = rec.get("pokemon_refs") or ([rec.get("pokemon")] if rec.get("pokemon") else [])
+            key = (tuple(refs), rec.get("spawn_id") or (rec.get("pool"), rec.get("bucket")),
+                   rec["source"])
             if key in seen:
                 continue
             seen.add(key)
+            if "habitat" in rec:  # habitat pool row (Cobblemon 1.8)
+                locs.append({
+                    "habitat": rec["habitat"],
+                    "pool": rec["pool"],
+                    "pokemon": rec["pokemon"],
+                    "bucket": rec["bucket"],
+                    "level": rec["level"],
+                    "phases": rec["phases"],
+                    "weight": rec["weight"],
+                    "position": rec["position"],
+                    "condition": rec["cond"] or None,
+                    "source": rec["source"],
+                })
+                continue
             locs.append({
                 "spawn_id": rec["spawn_id"],
-                "pool": rec["pool"],
+                "pool": rec.get("pool"),
+                "habitat": rec.get("habitat"),
                 "bucket": rec["bucket"],
                 "level": rec["level"],
+                "phases": rec.get("phases"),
                 "weight": rec["weight"],
                 "position": rec["position"],
                 "presets": rec["presets"] or None,
@@ -865,7 +970,8 @@ def main() -> None:
             # (A) on top: spawn rules for this id (list = one record per spawn rule)
             "spawn_rules": locs,
             "spawn_rule_count": len(locs),
-            "biome_count": len({b for l in locs for b in (l["biomes"] or [])}),
+            "biome_count": len({b for l in locs for b in (l.get("biomes") or [])}),
+            "habitat_count": len({h for l in locs if (h := l.get("habitat"))}),
             "base_species": base,
             "species_source": sp["source"] if sp else None,
             "overridden_by": sp.get("overridden_by") if sp else None,
@@ -879,10 +985,11 @@ def main() -> None:
             "name": sp["data"].get("name") if sp else None,
             "file": f"pokemon/{sanitize_name(ref)}.json",
             "rules": len(locs),
+            "habitat": len({h for l in locs if (h := l.get("habitat"))}) or None,
             "base": base,
-            "species": bool(sp),
-            "biomes": sorted({b for l in locs for b in (l["biomes"] or [])}),
-        })
+                "species": bool(sp),
+                "biomes": sorted({b for l in locs for b in (l.get("biomes") or [])}),
+            })
     (out_dir / "pokemon_index.json").write_text(
         json.dumps(clean(index_rows), separators=(",", ":")) + "\n")
 
@@ -972,6 +1079,30 @@ def main() -> None:
     (out_dir / "spawn_weights.json").write_text(
         json.dumps(clean(lookup), separators=(",", ":")) + "\n")
 
+    # ---- (B) habitats (Cobblemon 1.8) -------------------------------------------
+    # Structures with their own phase-gated spawn pool (data/cobblemon/habitat_pools/).
+    # No biome refs: a habitat only spawns where placed; its rows carry `phases`
+    # (which habitat phase they are active in) and the pool cycles through phases.
+    if habitat_records:
+        habitats_doc = {
+            "model": (
+                "habitats are placed structures (habitat_block) that roll their own spawn pool instead of the "
+                "location's biome pool. A habitat cycles through `phases` (1..N); only rows whose `phases` string "
+                "includes the current phase are active in that cycle step. "
+                "P(row @ habitat H, phase p) = bucket_weights[b]/sum(active bucket weights in phase p) "
+                "* w(row,p)/sum(w(row',p) over rows active in H bucket b phase p) - same bucket math as "
+                "spawn_weights.json, with `activatedHabitatBuckets` (bucket_weights_source) as the bucket table. "
+                "`phases` strings use the raw Cobblemon vocabulary (e.g. '1-4', '1, 3-9', '5'; 'phases' may be '1-25' "
+                "or '2-9'). A row is ACTIVE at phase p when p is in its `phases` set and its `cond` world gates hold. "
+                "`species` (title-case) + `modifiers` (e.g. 'alolan', 'flower=blue') resolve to the raw id in `pokemon`.")
+            ,
+            "bucket_weights_source": bucket_weights_source,
+            "habitat_pools": habitat_records,
+            "source_of_truth": "data/cobblemon/habitat_pools/<id>.json (Cobblemon 1.8)",
+        }
+        (out_dir / "habitats.json").write_text(
+            json.dumps(clean(habitats_doc), separators=(",", ":")) + "\n")
+
     # ---- meta ===================================================================
     meta = {
         "pack": PROJECT_SLUG,
@@ -998,6 +1129,8 @@ def main() -> None:
             "drops_pokemon": sum(1 for r in drops.values() if r["entries"]),
             "drops_entries": sum(len(r["entries"]) for r in drops.values()),
             "overridden_species": len(overridden_species),
+            "habitats": len(habitat_records),
+            "herd_entries": sum(1 for r in records if r.get("herd")),
         },
         "disabled_pools": disabled_pools,
         "bucket_weights": bucket_weights,
@@ -1042,6 +1175,7 @@ def main() -> None:
             "spawn_weights.json holds raw weights (NOT pre-normalized probabilities, since `conditions` make the active row set world-state-dependent): location -> bucket -> [{pokemon, weight, conditions?}]; bucket_weights + formula are in the same file; rows are grouped per distinct condition set (identical duplicates summed); conditions vocabulary: presets / world {{time: day|night|dusk, skylight:{min,max}, can_see_sky, raining, thundering, near_blocks:[ids], base_blocks, y:{min,max}, x:{min,max}, max_light, moon, slime_chunk, lure_min, lure_max, rod, bait, bobber, dimensions}} - bounds are objects {min,max} and may be one-sided (y:{max:48} = at most 48) - / weight_mult ({multiplier, when{{same world keys}}}) / requires_mods / anti_biomes (resolved; spawn excluded there) / anti_structures / anti_world (same world schema)",
             "spawn_weights.json is the single odds source; examples/spawn_odds.py is a reference odds calculator (any pokémon as CLI arg)",
             "drops.json = item drops per pokemon (kill trigger + pasture, gated by pack pastureLoot config); entries omit percentage (default 100) and quantity_range (default 1), bounds are {min,max}; same species file path resolved across tiers, higher tier wins",
+            "habitats.json = habitat pools (Cobblemon 1.8: data/cobblemon/habitat_pools/); habitats are placed structures with their own phase-gated pool: each row's `phases` (raw strings like '1-4', '1, 3-9') says which cycle phases it is active in; species+modifiers -> raw `pokemon` id; rows also appear in pokemon/<id>.json spawn_rules (with `habitat` + `phases`); bucket math = spawn_weights.json with the activatedHabitatBuckets table",
         ],
         "drop_model": (
             "See drops.json -> drop_model. In short: a trigger grants an `amount` drop budget; each slot picks the "
