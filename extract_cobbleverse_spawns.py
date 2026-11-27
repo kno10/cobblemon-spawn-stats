@@ -348,6 +348,7 @@ WORLD_KEY = {
     "bait": "bait",
     "bobber": "bobber",
     "dimensions": "dimensions",
+    "fluid": "fluid",
 }
 
 
@@ -413,7 +414,52 @@ def condition_descriptors(rec: dict) -> list[dict]:
     return out
 
 
-def build_spawn_record(entry: dict, pool_path: str, pool: dict, source_label: str) -> dict:
+def apply_presets(rec: dict, presets: dict[str, tuple[dict, str]],
+                  unknown: set[str]) -> None:
+    """Apply the row's non-natural spawn detail presets (Cobblemon 1.7+).
+
+    Verified against SpawnDetailAdapter / SpawnDetailPreset bytecode: each preset
+    (data/cobblemon/spawn_detail_presets/<id>.json) contributes its `condition`
+    (AND-ed with the row's own condition, merged key-by-key - row wins on
+    conflict) and its `anticondition` (OR-ed with the row's anticondition,
+    deduped); presets override the row's bucket/position/weight/percentage when
+    they set them. So e.g. `presets: ["trail_ruins"]` is an extra world gate
+    (y >= 32, near trail-ruins blocks, ...) on top of the row's own condition -
+    the UI must treat it like any other condition for odds math."""
+    for name in rec["presets"]:
+        if name == "natural":
+            continue  # 'natural' is the default context, not a gate
+        if name not in presets:
+            if name not in unknown:
+                print(f"  !! unknown spawn detail preset: {name!r} "
+                      f"({rec['spawn_id']} in {rec['source']}) - row gate missing")
+            unknown.add(name)
+            continue
+        p = presets[name][0]
+        if p.get("bucket"):
+            rec["bucket"] = p["bucket"]
+        if p.get("weight") is not None:
+            rec["weight"] = p["weight"]
+        if p.get("spawnablePositionType"):
+            rec["position"] = p["spawnablePositionType"]
+        cond = rec["cond"]
+        pc = {k: v for k, v in (p.get("condition") or {}).items() if v is not None}
+        cond.update({k: v for k, v in pc.items() if k not in cond})
+        if pc.get("structures"):  # location gate: merge with the row's own structures
+            seen = set(rec["structures"])
+            rec["structures"] += [s for s in pc["structures"] if not s in seen]
+        ac = p.get("anticondition")
+        if isinstance(ac, dict):
+            row_ac = rec.get("anti_condition")
+            if isinstance(row_ac, dict):
+                rec["anti_condition"] = {k: v for k, v in dict(ac, **row_ac).items() if v is not None}
+            else:
+                rec["anti_condition"] = {k: v for k, v in ac.items() if v is not None}
+
+
+def build_spawn_record(entry: dict, pool_path: str, pool: dict, source_label: str,
+                       presets: dict[str, tuple[dict, str]] | None = None,
+                       unknown_presets: set[str] | None = None) -> dict:
     """Normalize one pool spawn row. `pokemon-herd` rows carry no single
     `pokemon` ref: the member ids live in `herd` (cleaned per-species ids are
     added in main, where the species-id set is known)."""
@@ -429,7 +475,7 @@ def build_spawn_record(entry: dict, pool_path: str, pool: dict, source_label: st
 
     required_mods = (pool.get("neededInstalledMods") or []) + (pool.get("neededUninstalledMods") or [])
 
-    return {
+    rec = {
         "spawn_id": entry.get("id"),
         "pokemon_refs": pokemon_refs,
         "type": entry.get("type", "pokemon"),
@@ -437,7 +483,7 @@ def build_spawn_record(entry: dict, pool_path: str, pool: dict, source_label: st
         "level": parse_level_range(entry.get("level") or entry.get("levelRange")),
         "weight": entry.get("weight"),
         "position": entry.get("spawnablePositionType"),
-        "presets": entry.get("presets") or [],
+        "presets": [p.lower() for p in (entry.get("presets") or []) if isinstance(p, str)],
         "biome_refs": normalize_tag_members(condition.get("biomes") or []),
         "structures": condition.get("structures") or [],
         "cond": {k: v for k, v in condition.items()
@@ -458,6 +504,9 @@ def build_spawn_record(entry: dict, pool_path: str, pool: dict, source_label: st
         } for h in entry.get("herdablePokemon", []) if isinstance(h, dict)],
         "source": f"{source_label} :: {pool_path}",
     }
+    if presets:
+        apply_presets(rec, presets, unknown_presets or set())
+    return rec
 
 
 def build_habitat_record(entry: dict, pool_path: str, pool: dict, source_label: str) -> dict:
@@ -785,6 +834,7 @@ def main() -> None:
 
     # ---- normalize spawn records from effective pools -------------------------
     records: list[dict] = []
+    unknown_presets: set[str] = set()
     for path in sorted(pools):
         pool, source_label = pools[path]
         if not pool.get("enabled", True):
@@ -794,7 +844,10 @@ def main() -> None:
         for entry in pool.get("spawns") or []:
             if not isinstance(entry, dict):
                 continue
-            rec = build_spawn_record(entry, f"spawn_pool_world/{base_name}", pool, source_label)
+            if entry.get("type") == "empty":  # filler row (occupies bucket weight, no pokemon)
+                continue
+            rec = build_spawn_record(entry, f"spawn_pool_world/{base_name}", pool, source_label,
+                                     presets=presets, unknown_presets=unknown_presets)
             rec["pool"] = base_name
             rec["pool_dex"] = int(m.group(1)) if m else None
             if not rec["pokemon_refs"] and rec["herd"]:  # herd rows: member ids
@@ -1132,6 +1185,7 @@ def main() -> None:
             "overridden_species": len(overridden_species),
             "habitats": len(habitat_records),
             "herd_entries": sum(1 for r in records if r.get("herd")),
+            "unknown_presets": len(unknown_presets),
         },
         "disabled_pools": disabled_pools,
         "bucket_weights": bucket_weights,
@@ -1141,8 +1195,8 @@ def main() -> None:
             " * w(row,S)/sum(w(row',S) over rows active at this location in bucket b in state S)"
             "  - S = concrete world state (day/night, weather, skylight, near-by blocks, ...)."
             "  - a row is ACTIVE at location L in state S when every gate in its `conditions` holds:"
-            "    * `presets` - the active context must be in this list (a natural context = any plain spawn context;"
-            "      rows tagged with a specific context like dungeon/vanilla_structure only roll in that detail);"
+            "    * `presets` - the row's spawn detail preset context; the preset's own gates are already merged into `world`/`anti_world`, so this is identification only (e.g. 'in trail_ruins context');",
+            
             "    * `world`   - all keys must hold (time, skylight, can_see_sky, raining, thundering, near_blocks, base_blocks,"
             "      y/x range, max_light, moon, slime_chunk, lure_min/lure_max, rod/bait/bobber, dimensions);"
             "    * no `anti_biomes`/`anti_structures`/`anti_world` of the row may exclude location L or state S."
@@ -1173,10 +1227,11 @@ def main() -> None:
             "datapacks under overrides/datapacks/extra/ (Hoenn, Johto, Sinnoh, Terralith) are opt-in region add-ons but their tag files are still consulted for tag resolution; treat their biomes as optional",
             "vanilla biome tags (#minecraft:is_*) are resolved from built-in 1.21.1 definitions (mcmeta); unresolved_tags are the rest (mostly #c:* common tags and tags of uninstalled mods) and make a spawn's biome list incomplete",
             "weights 0 entries are trigger/event spawns (custom zones, story spawns) and carry no probability",
-            "spawn_weights.json holds raw weights (NOT pre-normalized probabilities, since `conditions` make the active row set world-state-dependent): location -> bucket -> [{pokemon, weight, conditions?}]; bucket_weights + formula are in the same file; rows are grouped per distinct condition set (identical duplicates summed); conditions vocabulary: presets / world {{time: day|night|dusk, skylight:{min,max}, can_see_sky, raining, thundering, near_blocks:[ids], base_blocks, y:{min,max}, x:{min,max}, max_light, moon, slime_chunk, lure_min, lure_max, rod, bait, bobber, dimensions}} - bounds are objects {min,max} and may be one-sided (y:{max:48} = at most 48) - / weight_mult ({multiplier, when{{same world keys}}}) / requires_mods / anti_biomes (resolved; spawn excluded there) / anti_structures / anti_world (same world schema)",
+            "spawn_weights.json holds raw weights (NOT pre-normalized probabilities, since `conditions` make the active row set world-state-dependent): location -> bucket -> [{pokemon, weight, conditions?}]; bucket_weights + formula are in the same file; rows are grouped per distinct condition set (identical duplicates summed); conditions vocabulary: presets (already resolved into the row's world gate - see preset note) / world {{time: day|night|dusk, skylight:{min,max}, can_see_sky, raining, thundering, near_blocks:[ids], base_blocks, y:{min,max}, x:{min,max}, max_light, moon, slime_chunk, lure_min, lure_max, rod, bait, bobber, fluid, dimensions}} - bounds are objects {min,max} and may be one-sided (y:{max:48} = at most 48) - / weight_mult ({multiplier, when{{same world keys}}}) / requires_mods / anti_biomes (resolved; spawn excluded there) / anti_structures / anti_world (same world schema)",
             "spawn_weights.json is the single odds source; examples/spawn_odds.py is a reference odds calculator (any pokémon as CLI arg)",
             "drops.json = item drops per pokemon (kill trigger + pasture, gated by pack pastureLoot config); entries omit percentage (default 100) and quantity_range (default 1), bounds are {min,max}; same species file path resolved across tiers, higher tier wins",
             "habitats.json = habitat pools (Cobblemon 1.8: data/cobblemon/habitat_pools/); habitats are placed structures with their own phase-gated pool: each row's `phases` (raw strings like '1-4', '1, 3-9') says which cycle phases it is active in; species+modifiers -> raw `pokemon` id; rows also appear in pokemon/<id>.json spawn_rules (with `habitat` + `phases`); bucket math = spawn_weights.json with the activatedHabitatBuckets table",
+            "`presets` in spawn rows are RESOLVED: each non-natural preset (data/cobblemon/spawn_detail_presets/<id>.json) contributes its condition to the row's world gate (AND-ed, key-by-key; row wins on conflict) and its anticondition to anti_world; preset structures merge into the row's structure locations (e.g. trail_ruins -> structure:minecraft:trail_ruins); presets can override bucket/weight/position (none of the shipped presets do); the `presets` descriptor is kept for identification (e.g. 'in trail_ruins context') and is redundant with the world gate for odds math; unknown preset names are reported (counts.unknown_presets); title-cased refs (cobblemon-additions ships 'Natural'/'Water'/'Treetop', which Cobblemon would not resolve) are lowercased and resolved",
         ],
         "drop_model": (
             "See drops.json -> drop_model. In short: a trigger grants an `amount` drop budget; each slot picks the "

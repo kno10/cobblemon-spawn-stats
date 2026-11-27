@@ -132,12 +132,16 @@ pre-normalized — `conditions` make the active row set world-state-dependent):
 - `weight` is the aggregated in-game weight; **no probability in the lookup** —
   the UI computes it from `bucket_weights` + row weights, filtered by `conditions`.
 - a row is *active* at (location L, state S) when every gate holds: `world` keys
-  match S, `presets` allow the active spawn context, no `anti_*` excludes L/S.
+  match S, no `anti_*` excludes L/S.
 - `weight_mult` adjusts the effective weight when its `when` object (same world
   vocabulary) holds — can go up **or down** (e.g. machamp ×0.25 at night).
 - `conditions` vocabulary (one of these per concern, emitted only when nonzero):
-  - `presets`: context list (natural context = plain; specific contexts like
-    `dungeon` only roll in that spawn detail).
+  - `presets`: already resolved into the row's `world`/`anti_world` gates (each
+    non-natural preset's condition is AND-ed in key-by-key, row wins on conflict;
+    preset structures merge into `structure:` locations) — kept as a descriptor
+    for identification ("in trail_ruins context"), redundant with `world` for
+    odds math. Cobblemon 1.7+; `data/cobblemon/spawn_detail_presets/*.json`. Title-
+    cased refs (cobblemon-additions: "Natural"/"Water"/"Treetop") are lowercased.
   - `world`: `{time: day|night|dusk, skylight:{min,max} (baseline {min:8,max:15} is
     suppressed), can_see_sky, raining, thundering, near_blocks:[ids],
     base_blocks, y:{min,max}, x:{min,max}, max_light, moon, slime_chunk,

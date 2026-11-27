@@ -30,12 +30,30 @@ def base_state() -> dict:
     return {
         "time": "day", "raining": False, "thundering": False, "can_see_sky": True,
         "skylight": {"min": 8, "max": 15}, "moon": None, "slime_chunk": False, "fishing": False,
-        "near_blocks": None, "context": None, "structures": None,
+        "near_blocks": None, "structures": None,
     }
 
 
+def _y_pick(v):
+    if isinstance(v, dict):
+        mn, mx = v.get("min"), v.get("max")
+        if mn is None and mx is None:
+            return 64
+        if mn is None:
+            return max(-64, mx - 1)
+        if mx is None:
+            return mn
+        return (mn + mx) // 2
+    return v
+
+
 def state_of_row(row: dict) -> dict:
-    """The state in which this row rolls: neutral baseline pinned by the row's gates."""
+    """The state in which this row rolls: neutral baseline pinned by the row's gates.
+
+    `presets` are already resolved into the row's `world` gate at extraction time
+    (e.g. 'trail_ruins' -> y >= 32, near trail-ruins blocks, on cobblestone/stone),
+    so the state is fully world-gate driven: spatial gates (y, max_light) get a
+    satisfiable value, near_blocks pins the proximity requirement."""
     s = base_state()
     for c in row.get("conditions") or []:
         w = c.get("world") or {}
@@ -43,19 +61,22 @@ def state_of_row(row: dict) -> dict:
                   "moon", "slime_chunk", "near_blocks"):
             if k in w:
                 s[k] = w[k]
+        if "y" in w:
+            s["y"] = _y_pick(w["y"])
+        if "max_light" in w:
+            s["max_light"] = w["max_light"]
+        if "near_blocks" in w:
+            s["near_blocks"] = w["near_blocks"]
         if any(k in w for k in ("rod", "bait", "bobber", "lure_min", "lure_max")):
             s["fishing"] = True
         if "structures" in c:
             s["structures"] = c["structures"]
-        if "presets" in c:
-            specials = [p for p in c["presets"] if p != "natural"]
-            if specials:
-                s["context"] = specials[0].lower()
     return s
 
 
 def gate_holds(w: dict, s: dict) -> bool:
-    """Does a world gate hold in state s? Untouched keys count as satisfiable."""
+    """Does a world gate hold in state s? Untouched keys count as satisfiable.
+    Spatial keys (x, base_blocks) are where-info, not state: always satisfiable."""
     checks = {
         "time": lambda v: s.get("time") == v,
         "raining": lambda v: bool(s.get("raining")) is v,
@@ -66,16 +87,29 @@ def gate_holds(w: dict, s: dict) -> bool:
         "moon": lambda v: s.get("moon") == v,
         "slime_chunk": lambda v: bool(s.get("slime_chunk")) is v,
         "fishing": lambda v: bool(s.get("fishing")) is v,
+        "y": lambda v: _satisfies(s.get("y"), v),
+        "max_light": lambda v: (s.get("max_light") or 0) <= v,
     }
     for k, v in (w or {}).items():
-        if k in ("y", "x", "base_blocks", "max_light"):
-            continue  # spatial: where-info, always satisfiable
+        if k in ("x", "base_blocks", "fluid"):
+            continue  # spatial/where-info, always satisfiable
         fn = checks.get(k)
         if fn and not fn(v):
             return False
         if k in ("rod", "bait", "bobber") and not s.get("fishing"):
             return False
     return True
+
+
+def _satisfies(y, v):
+    if y is None:
+        return True
+    if isinstance(v, dict):
+        if v.get("min") is not None and y < v["min"]:
+            return False
+        if v.get("max") is not None and y > v["max"]:
+            return False
+    return y == v
 
 
 def active_in(row: dict, s: dict, loc: str) -> bool:
@@ -86,13 +120,6 @@ def active_in(row: dict, s: dict, loc: str) -> bool:
             return False
         if "anti_world" in c and not gate_holds(c["anti_world"], s):
             return False
-        if "presets" in c:
-            specials = [p for p in c["presets"] if p != "natural"]
-            if specials:
-                if s.get("context") not in [x.lower() for x in specials]:
-                    return False
-            elif s.get("context") is not None:
-                return False
         if "world" in c and not gate_holds(c["world"], s):
             return False
         if "structures" in c and s.get("structures") and list(s["structures"]) != list(c["structures"]):
