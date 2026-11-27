@@ -867,10 +867,11 @@ def main() -> None:
             if aunres:
                 rec["unresolved_refs"] = sorted(set(rec["unresolved_refs"]) | aunres)
         rec["conditions"] = condition_descriptors(rec)
-        for b in rec["biomes"]:
-            add_location(b, "biome", rec)
-        for cz in rec["custom_zones"]:
-            add_location(cz, "custom_zone", rec)
+        if not rec["structures"]:  # structure-scoped rows only roll in that structure:
+            for b in rec["biomes"]:  # never list them under biomes
+                add_location(b, "biome", rec)
+            for cz in rec["custom_zones"]:
+                add_location(cz, "custom_zone", rec)
         for s in rec["structures"]:
             add_location(f"structure:{s}", "structure", rec)
         for u in sorted(unresolved):
