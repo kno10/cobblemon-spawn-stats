@@ -28,6 +28,7 @@ import json
 import math
 import pathlib
 import random
+import re
 
 
 def amount_range(drops: dict) -> tuple[int, int]:
@@ -99,16 +100,29 @@ def simulate_triggers(drops: dict, n: int, rng: random.Random,
     return out
 
 
+def _pick_output(root: pathlib.Path, version: str | None) -> pathlib.Path:
+    dirs = sorted(root.glob("output/cobbleverse-*"))
+    if version:
+        d = root / f"output/cobbleverse-{version}"
+        if d.is_dir():
+            return d
+        raise SystemExit(f"no output for version {version}; have: {[p.name for p in dirs]}")
+    if not dirs:
+        raise SystemExit("no output yet; run extract_cobbleverse_spawns.py first")
+    return max(dirs, key=lambda p: tuple(int(x) for x in re.findall(r"\d+", p.name)))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("pokemon", nargs="?", default="pumpkaboo")
+    ap.add_argument("--version", default=None, help="cobbleverse version, e.g. 1.8.1 (default: latest extracted)")
     ap.add_argument("--trials", type=int, default=200_000)
     ap.add_argument("--seed", type=int, default=17)
     args = ap.parse_args()
     q = args.pokemon.lower()
 
     root = pathlib.Path(__file__).resolve().parent.parent
-    d = next(root.glob("output/cobbleverse-*"))
+    d = _pick_output(root, args.version)
     doc = json.loads((d / "drops.json").read_text())
     table = doc.get("pokemon") or {}
     hits = {k: v for k, v in table.items() if q in k.lower()}

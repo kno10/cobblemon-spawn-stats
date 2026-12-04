@@ -224,7 +224,11 @@ Raw drop tables for `data/cobblemon/species/<gen>/<id>.json` →
   (`data/cobblemon/species/<gen>/<id>.json`, same higher-tier-wins rule as drops —
   e.g. `mega_showdown` / COBBLEVERSE-DP override the base jar) + `spawn_rules`
   (list of one record per spawn rule, incl. resolved biomes/conditions) +
-  `species_source` / `overridden_by` / `sources`. Species-only pokémon have no
+  `species_source` / `overridden_by` / `sources`. The pass-through also carries
+  **mount data**: `riding.behaviours.{LAND,AIR,LIQUID}.stats`
+  (`SPEED`/`ACCELERATION`/`JUMP`/`STAMINA`/`SKILL`, raw range strings like
+  `"45-65"`) and `behaviour.moving` (walk `walkSpeed`, swim `swimSpeed`,
+  fly `canFly`/`flySpeedHorizontal`) + `primaryType`/`secondaryType`. Species-only pokémon have no
   `spawn_rules`; variant form ids (e.g. `sandslash alolan`,  species fields (e.g. `sandslash alolan`, `basculin striped=blue`,
   `magikarp_magikarp_jump=...`) have no species file of their own — they embed the
   base species file (first id token is the base species id) plus a `base_species`
